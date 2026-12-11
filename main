@@ -1,0 +1,255 @@
+"""Consent-based location sharing (learning demo).
+
+Install:  pip install fastapi uvicorn
+Run:      uvicorn main:app --reload
+Open:     http://localhost:8000
+
+Login codes print in the terminal unless Twilio is configured (see README).
+Use HTTPS before letting other people use this.
+"""
+import base64
+import os
+import secrets
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+db = sqlite3.connect("share.db", check_same_thread=False, isolation_level=None)
+db.executescript("""
+CREATE TABLE IF NOT EXISTS codes(phone TEXT PRIMARY KEY, code TEXT, expires REAL, tries INT);
+CREATE TABLE IF NOT EXISTS logins(token TEXT PRIMARY KEY, phone TEXT, expires REAL);
+CREATE TABLE IF NOT EXISTS shares(owner TEXT, viewer TEXT, status TEXT, PRIMARY KEY(owner, viewer));
+CREATE TABLE IF NOT EXISTS locations(phone TEXT PRIMARY KEY, lat REAL, lon REAL, updated REAL);
+""")
+
+PHONE = r"^\+[1-9]\d{7,14}$"
+
+
+hits = {}  # IP address -> times of recent code requests
+
+
+def send_sms(phone: str, text: str):
+    """Uses Twilio if configured, otherwise prints to the terminal."""
+    sid, key, sender = (os.getenv(n) for n in ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM"))
+    if not (sid and key and sender):
+        print(f"SMS to {phone}: {text}")
+        return
+    req = urllib.request.Request(
+        f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+        data=urllib.parse.urlencode({"To": phone, "From": sender, "Body": text}).encode(),
+        headers={"Authorization": "Basic " + base64.b64encode(f"{sid}:{key}".encode()).decode()},
+    )
+    urllib.request.urlopen(req, timeout=10)
+
+
+class Phone(BaseModel):
+    phone: str = Field(pattern=PHONE)
+
+
+class Login(Phone):
+    code: str
+
+
+class Location(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+
+
+def current_user(authorization: str = Header("")) -> str:
+    row = db.execute("SELECT phone FROM logins WHERE token=? AND expires>?", (authorization, time.time())).fetchone()
+    if not row:
+        raise HTTPException(401, "Please log in")
+    return row[0]
+
+
+@app.post("/code")
+def send_code(body: Phone, request: Request):
+    ip = request.client.host
+    recent = [t for t in hits.get(ip, []) if t > time.time() - 3600]
+    if len(recent) >= 10:
+        raise HTTPException(429, "Too many requests. Try again later.")
+    hits[ip] = recent + [time.time()]
+    old = db.execute("SELECT expires FROM codes WHERE phone=?", (body.phone,)).fetchone()
+    if old and old[0] > time.time():
+        raise HTTPException(429, "Code already sent. Wait 5 minutes for a new one.")
+    code = f"{secrets.randbelow(10**6):06d}"
+    db.execute("REPLACE INTO codes VALUES(?,?,?,0)", (body.phone, code, time.time() + 300))
+    try:
+        send_sms(body.phone, f"Your login code is {code}")
+    except OSError:
+        db.execute("DELETE FROM codes WHERE phone=?", (body.phone,))
+        raise HTTPException(502, "Could not send the SMS")
+    return {"ok": True}
+
+
+@app.post("/login")
+def login(body: Login):
+    row = db.execute("SELECT code, expires, tries FROM codes WHERE phone=?", (body.phone,)).fetchone()
+    if not row or row[1] < time.time() or row[2] >= 5:
+        raise HTTPException(400, "Code expired or locked")
+    if not secrets.compare_digest(row[0].encode(), body.code.encode()):
+        db.execute("UPDATE codes SET tries=tries+1 WHERE phone=?", (body.phone,))
+        raise HTTPException(400, "Wrong code")
+    db.execute("DELETE FROM codes WHERE phone=?", (body.phone,))
+    token = secrets.token_urlsafe(32)
+    db.execute("INSERT INTO logins VALUES(?,?,?)", (token, body.phone, time.time() + 7 * 86400))
+    return {"token": token}
+
+
+@app.post("/request")
+def request_location(body: Phone, me: str = Depends(current_user)):
+    db.execute("INSERT OR IGNORE INTO shares VALUES(?,?,'pending')", (body.phone, me))
+    return {"ok": True}
+
+
+@app.post("/accept")
+def accept(body: Phone, me: str = Depends(current_user)):
+    db.execute("UPDATE shares SET status='accepted' WHERE owner=? AND viewer=?", (me, body.phone))
+    return {"ok": True}
+
+
+@app.post("/remove")
+def remove(body: Phone, me: str = Depends(current_user)):
+    """Decline a request or stop sharing."""
+    db.execute("DELETE FROM shares WHERE owner=? AND viewer=?", (me, body.phone))
+    return {"ok": True}
+
+
+@app.post("/location")
+def update_location(body: Location, me: str = Depends(current_user)):
+    db.execute("REPLACE INTO locations VALUES(?,?,?,?)", (me, body.lat, body.lon, time.time()))
+    return {"ok": True}
+
+
+@app.post("/hide")
+def hide(me: str = Depends(current_user)):
+    db.execute("DELETE FROM locations WHERE phone=?", (me,))
+    return {"ok": True}
+
+
+@app.post("/logout")
+def logout(me: str = Depends(current_user)):
+    hide(me)
+    db.execute("DELETE FROM logins WHERE phone=?", (me,))
+    return {"ok": True}
+
+
+@app.post("/delete-account")
+def delete_account(me: str = Depends(current_user)):
+    logout(me)
+    db.execute("DELETE FROM shares WHERE owner=? OR viewer=?", (me, me))
+    return {"ok": True}
+
+
+@app.get("/status")
+def status(me: str = Depends(current_user)):
+    mine = db.execute("SELECT viewer, status FROM shares WHERE owner=?", (me,)).fetchall()
+    # Only accepted shares, and only locations from the last 10 minutes
+    seen = db.execute(
+        "SELECT l.phone, l.lat, l.lon FROM shares s JOIN locations l ON l.phone=s.owner "
+        "WHERE s.viewer=? AND s.status='accepted' AND l.updated>?",
+        (me, time.time() - 600),
+    ).fetchall()
+    return {"viewers": mine, "visible": seen}
+
+
+PAGE = """<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Location sharing</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px system-ui;max-width:28rem;margin:auto;padding:1rem}
+input,button{font:inherit;padding:.5rem;margin:.25rem 0}
+</style>
+<h1>Location sharing</h1>
+<div id="auth">
+  <input id="phone" placeholder="+15551234567">
+  <button onclick="sendCode()">Send code</button><br>
+  <input id="code" placeholder="6-digit code">
+  <button onclick="login()">Log in</button>
+</div>
+<div id="main" hidden>
+  <button onclick="share()">Share my location while this page is open</button>
+  <button onclick="stop()">Stop updating</button>
+  <button onclick="leave('/logout')">Log out</button>
+  <button onclick="confirm('Delete your account?') && leave('/delete-account')">Delete account</button>
+  <h2>Ask to see someone</h2>
+  <input id="other" placeholder="+15557654321">
+  <button onclick="ask()">Send request</button>
+  <h2>Who can see me</h2><div id="viewers"></div>
+  <h2>People I can see</h2><div id="visible"></div>
+</div>
+<script>
+let token = localStorage.getItem("token") || "", watching = null;
+const $ = id => document.getElementById(id);
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? "POST" : "GET",
+    headers: {"Content-Type": "application/json", Authorization: token},
+    body: body && JSON.stringify(body)});
+  const data = await r.json();
+  if (r.status === 401) { localStorage.removeItem("token"); location.reload(); }
+  if (!r.ok) { alert(typeof data.detail === "string" ? data.detail : "Check the number format"); throw Error(); }
+  return data;
+}
+const sendCode = async () => { await api("/code", {phone: $("phone").value}); alert("Code sent"); };
+async function login() {
+  token = (await api("/login", {phone: $("phone").value, code: $("code").value})).token;
+  localStorage.setItem("token", token);
+  start();
+}
+function start() {
+  $("auth").hidden = true; $("main").hidden = false;
+  refresh(); setInterval(refresh, 5000);
+}
+async function stop() {
+  if (watching !== null) navigator.geolocation.clearWatch(watching);
+  watching = null;
+  await api("/hide", {});
+}
+async function leave(path) {
+  await stop(); await api(path, {});
+  localStorage.removeItem("token"); location.reload();
+}
+const ask = async () => { await api("/request", {phone: $("other").value}); alert("Request sent"); };
+function share() {
+  if (watching !== null) return;
+  watching = navigator.geolocation.watchPosition(
+    p => api("/location", {lat: p.coords.latitude, lon: p.coords.longitude}),
+    e => alert(e.message));
+}
+function button(label, path, phone) {
+  const b = document.createElement("button");
+  b.textContent = label;
+  b.onclick = async () => { await api(path, {phone}); refresh(); };
+  return b;
+}
+async function refresh() {
+  const s = await api("/status");
+  $("viewers").replaceChildren(...s.viewers.map(([phone, state]) => {
+    const d = document.createElement("div");
+    d.append(phone + " (" + state + ") ");
+    if (state === "pending") d.append(button("Accept", "/accept", phone));
+    d.append(button(state === "pending" ? "Decline" : "Stop sharing", "/remove", phone));
+    return d;
+  }));
+  $("visible").replaceChildren(...s.visible.map(([phone, lat, lon]) => {
+    const a = document.createElement("a");
+    a.textContent = phone + ": open map";
+    a.href = `https://www.google.com/maps?q=${lat},${lon}`;
+    a.target = "_blank";
+    const d = document.createElement("div"); d.append(a); return d;
+  }));
+}
+if (token) start();
+</script>"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return PAGE
